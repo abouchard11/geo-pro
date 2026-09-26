@@ -1,0 +1,37 @@
+{
+  "name": "geo-pro",
+  "version": "0.1.0",
+  "description": "Install the Midnight GEO Pro Pack from a license key. Buyer never touches a zip.",
+  "type": "module",
+  "bin": {
+    "geo-pro": "./bin/geo-pro.js"
+  },
+  "files": [
+    "bin",
+    "lib"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "geo-pro": "node bin/geo-pro.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abouchard11/geo-pro.git"
+  },
+  "keywords": [
+    "geo",
+    "aeo",
+    "claude",
+    "hermes",
+    "midnightdev"
+  ],
+  "author": "Alex Bouchard <alex@midnightdev.dev>",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/abouchard11/geo-pro/issues"
+  },
+  "homepage": "https://midnightdev.dev/geo-pack"
+}
