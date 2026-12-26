@@ -1,6 +1,6 @@
-# geo-pro
+<h1 align="center">geo-pro</h1>
 
-Install the Midnight GEO Pro Pack from a license key. The buyer never touches a zip.
+<p align="center"><b>Install the Midnight GEO Pro Pack from a license key. The buyer never touches a zip.</b></p>
 
 ```
 npx geo-pro install --license MDGP-XXXX-XXXX-XXXX-XXXX
