@@ -27,3 +27,7 @@ The license key is sent only to `https://midnightdev.dev` over HTTPS. A sha256 d
 Support: support@midnightdev.dev
 
 This CLI is MIT. The pack it installs is proprietary (Midnight GEO Pro Pack, single-seat commercial license).
+
+---
+
+Built by [Alex Bouchard](https://github.com/abouchard11) at [MidnightDev](https://midnightdev.dev) · [Work with me](https://midnightdev.dev/services)
