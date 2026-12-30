@@ -1,7 +1,7 @@
 {
   "name": "geo-pro",
-  "version": "0.1.0",
-  "description": "Install the Midnight GEO Pro Pack from a license key. Buyer never touches a zip.",
+  "version": "0.2.0",
+  "description": "Install the free Midnight GEO Pro Pack for Claude Code, Hermes or Grok.",
   "type": "module",
   "bin": {
     "geo-pro": "./bin/geo-pro.js"
