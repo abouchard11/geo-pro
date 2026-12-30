@@ -1,18 +1,29 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { LATEST_URL } from "../lib/api.js";
-import { helpText, main, parseArgs, runInstall, runStatus, runUpdate } from "../lib/cli.js";
-import { readRecord } from "../lib/record.js";
+import { helpText, main, parseArgs } from "../lib/cli.js";
 import { unzipBuffer } from "../lib/unzip.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const VERSION = "1.4.0";
-const versionedUrl = (version) =>
-  `https://github.com/abouchard11/midnight-seo-skills/releases/download/geo-pro-v${version}/midnight-geo-pro.zip`;
+const RUN = "npx github:abouchard11/geo-pro";
+
+// Written out here on purpose: a typo in the installer's own link has to fail these tests.
+const PACK = "https://github.com/abouchard11/midnight-seo-skills";
+const NEWEST = `${PACK}/releases/latest/download/midnight-geo-pro.zip`;
+const STORAGE = "https://release-assets.githubusercontent.com/signed/midnight-geo-pro.zip";
+const releaseUrl = (version) => `${PACK}/releases/download/geo-pro-v${version}/midnight-geo-pro.zip`;
+const redirect = (to, status = 302) => new Response(null, { status, headers: { Location: to } });
+
+// The commands write to the home folder. Point them away from the real one before anything
+// runs, so a skipped setup step can never install test files over someone's own skills.
+const NOWHERE = mkdtempSync(join(tmpdir(), "geo-pro-nowhere-"));
+process.env.GEO_PRO_HOME = NOWHERE;
+process.env.HOME = NOWHERE;
+process.on("exit", () => rmSync(NOWHERE, { recursive: true, force: true }));
 
 function crc32(buf) {
   let c = ~0;
@@ -29,69 +40,309 @@ function storeEntry(name, content) {
   const header = Buffer.alloc(30);
   header.writeUInt32LE(0x04034b50, 0);
   header.writeUInt16LE(20, 4);
-  header.writeUInt16LE(0, 6);
-  header.writeUInt16LE(0, 8);
   header.writeUInt32LE(crc32(data), 14);
   header.writeUInt32LE(data.length, 18);
   header.writeUInt32LE(data.length, 22);
   header.writeUInt16LE(nameBuf.length, 26);
-  header.writeUInt16LE(0, 28);
   return Buffer.concat([header, nameBuf, data]);
 }
 
-function fixtureZip(version = VERSION) {
+/** A pack zip whose files name their version, so a test can tell which one was installed. */
+function packZip(version = VERSION, { skills = true, staff = true } = {}) {
+  const root = `midnight-geo-pro-v${version}`;
   return Buffer.concat([
-    storeEntry(`midnight-geo-pro-v${version}/skills/geo/SKILL.md`, `# geo ${version}\n`),
-    storeEntry(`midnight-geo-pro-v${version}/skills/aeo/SKILL.md`, "# aeo\n"),
-    storeEntry(`midnight-geo-pro-v${version}/staff-bundles/STAFF.md`, "# staff\n"),
+    storeEntry(`${root}/README.md`, "# pack\n"),
+    ...(skills ? [storeEntry(`${root}/skills/geo/SKILL.md`, `# geo ${version}\n`)] : []),
+    ...(skills ? [storeEntry(`${root}/skills/aeo/SKILL.md`, "# aeo\n")] : []),
+    ...(staff ? [storeEntry(`${root}/staff-bundles/STAFF.md`, `# staff ${version}\n`)] : []),
+    ...(staff ? [storeEntry(`${root}/staff-bundles/grok/bot-cards.md`, `# cards ${version}\n`)] : []),
   ]);
 }
 
-/** GitHub as the installer sees it: a stable link that redirects to the newest release's file. */
-function fakeGitHub({ version = VERSION, zip = fixtureZip(version), latest, download } = {}) {
-  const calls = { latest: 0, download: 0, urls: [] };
+/** GitHub as the installer sees it: newest link, then versioned link, then GitHub's file storage. */
+function fakeGitHub({ version = VERSION, zip = packZip(version), newest, release, storage } = {}) {
+  const calls = [];
+  const routes = {
+    [NEWEST]: { method: "HEAD", answer: newest ?? (() => redirect(releaseUrl(version))) },
+    [releaseUrl(version)]: { method: "GET", answer: release ?? (() => redirect(STORAGE)) },
+    [STORAGE]: { method: "GET", answer: storage ?? (() => new Response(zip)) },
+  };
   const fetch = async (url, init = {}) => {
-    const u = String(url);
-    calls.urls.push(u);
-    if (u === LATEST_URL) {
-      calls.latest += 1;
-      assert.equal(init.redirect, "manual", "the version is read from the redirect, so do not follow it");
-      if (latest) return latest();
-      return new Response(null, { status: 302, headers: { Location: versionedUrl(version) } });
-    }
-    if (u === versionedUrl(version)) {
-      calls.download += 1;
-      if (download) return download();
-      return new Response(zip, { status: 200, headers: { "Content-Type": "application/octet-stream" } });
-    }
-    throw new Error(`unexpected fetch ${u}`);
+    calls.push(String(url));
+    const route = routes[String(url)];
+    assert.ok(route, `unexpected request: ${url}`);
+    assert.equal(init.method ?? "GET", route.method, `method for ${url}`);
+    assert.equal(init.redirect, "manual", `redirects are checked one at a time: ${url}`);
+    return route.answer();
   };
   return { fetch, calls };
 }
 
-function captureStderr(fn) {
-  const original = process.stderr.write;
-  let text = "";
-  process.stderr.write = (chunk) => {
-    text += chunk;
-    return true;
-  };
-  return Promise.resolve()
-    .then(fn)
-    .then((code) => ({ code, text }))
-    .finally(() => {
-      process.stderr.write = original;
-    });
-}
+describe("the commands", () => {
+  let home;
 
-describe("parseArgs", () => {
-  it("reads install --host --staff --profile, with nothing else required", () => {
-    const o = parseArgs(["install", "--host", "hermes", "--staff", "--profile=work"]);
-    assert.deepEqual(o, { command: "install", host: "hermes", staff: true, profile: "work", help: false });
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "geo-pro-home-"));
+    process.env.GEO_PRO_HOME = home;
   });
 
-  it("rejects flags it does not know", () => {
-    assert.throws(() => parseArgs(["install", "--nope"]), /unknown flag: --nope/);
+  afterEach(() => {
+    process.env.GEO_PRO_HOME = NOWHERE;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const read = (rel) => readFileSync(join(home, rel), "utf8");
+  const record = () => JSON.parse(read(".geo-pro/installed.json"));
+  const saveRecord = (body) => {
+    mkdirSync(join(home, ".geo-pro"), { recursive: true });
+    writeFileSync(join(home, ".geo-pro/installed.json"), typeof body === "string" ? body : JSON.stringify(body));
+  };
+
+  /** Runs the real command line and returns its exit code and everything it printed. */
+  async function run(args, github = fakeGitHub()) {
+    const out = [];
+    const original = process.stderr.write;
+    let err = "";
+    process.stderr.write = (chunk) => {
+      err += chunk;
+      return true;
+    };
+    try {
+      const code = await main(args, { fetch: github.fetch, log: (m) => out.push(m) });
+      return { code, out: out.join("\n"), err };
+    } finally {
+      process.stderr.write = original;
+    }
+  }
+
+  it("install: fills an empty home with no key, from GitHub only", async () => {
+    const github = fakeGitHub();
+    const { code, out } = await run(["install"], github);
+    assert.equal(code, 0);
+    assert.equal(read(".claude/skills/geo/SKILL.md"), `# geo ${VERSION}\n`);
+    assert.equal(read(".claude/skills/aeo/SKILL.md"), "# aeo\n");
+    assert.deepEqual(github.calls, [NEWEST, releaseUrl(VERSION), STORAGE]);
+    assert.match(out, /run \/geo yourdomain\.com/);
+  });
+
+  for (const [flags, dest] of [
+    [["--host", "claude"], ".claude/skills"],
+    [["--host=hermes"], ".hermes/skills"],
+    [["--host", "hermes", "--profile", "work-2"], ".hermes/profiles/work-2/skills"],
+    [["--host", "grok"], ".geo-pro/grok/skills"],
+  ]) {
+    it(`install: ${flags.join(" ")} installs to ~/${dest}`, async () => {
+      assert.equal((await run(["install", ...flags])).code, 0);
+      assert.equal(read(`${dest}/geo/SKILL.md`), `# geo ${VERSION}\n`);
+    });
+  }
+
+  it("install: --staff adds the staff bundles, and the cards for Grok", async () => {
+    assert.equal((await run(["install", "--host", "grok", "--staff"])).code, 0);
+    assert.equal(read(".geo-pro/staff-bundles/STAFF.md"), `# staff ${VERSION}\n`);
+    assert.equal(read(".geo-pro/grok/bot-cards.md"), `# cards ${VERSION}\n`);
+  });
+
+  it("install: records the version and choices, and nothing about a license", async () => {
+    await run(["install", "--host", "hermes", "--profile", "work", "--staff"]);
+    const { installedAt, ...rest } = record();
+    assert.deepEqual(rest, { version: VERSION, host: "hermes", staff: true, profile: "work" });
+    assert.ok(Date.parse(installedAt));
+  });
+
+  const work = { host: "hermes", staff: true, profile: "work", installedAt: "2026-10-01T00:00:00.000Z" };
+
+  it("update: downloads nothing when the newest version is installed", async () => {
+    saveRecord({ ...work, version: VERSION });
+    const github = fakeGitHub();
+    const { code, out } = await run(["update"], github);
+    assert.equal(code, 0);
+    assert.match(out, new RegExp(`Up to date \\(${VERSION}\\)`));
+    assert.deepEqual(github.calls, [NEWEST]);
+  });
+
+  for (const [what, extra] of [
+    ["a record from this version", {}],
+    ["a record from the license-key version", { licenseDigest: "a".repeat(64) }],
+  ]) {
+    it(`update: installs a newer pack where ${what} says, and asks for the version once`, async () => {
+      saveRecord({ ...work, version: VERSION, ...extra });
+      const github = fakeGitHub({ version: "1.10.0" });
+      const { code } = await run(["update"], github);
+      assert.equal(code, 0);
+      assert.equal(read(".hermes/profiles/work/skills/geo/SKILL.md"), "# geo 1.10.0\n");
+      assert.equal(read(".geo-pro/staff-bundles/STAFF.md"), "# staff 1.10.0\n");
+      assert.equal(existsSync(join(home, ".claude")), false, "only the recorded host is touched");
+      assert.deepEqual(github.calls, [NEWEST, releaseUrl("1.10.0"), STORAGE]);
+      const { installedAt, ...rest } = record();
+      assert.deepEqual(rest, { version: "1.10.0", host: "hermes", staff: true, profile: "work" });
+      assert.notEqual(installedAt, work.installedAt);
+    });
+  }
+
+  it("update: removes an old key digest even when there is nothing to install", async () => {
+    saveRecord({ ...work, version: VERSION, licenseDigest: "a".repeat(64) });
+    const github = fakeGitHub();
+    assert.equal((await run(["update"], github)).code, 0);
+    assert.deepEqual(record(), { version: VERSION, ...work });
+    assert.deepEqual(github.calls, [NEWEST]);
+  });
+
+  it("update: never goes back to an older version", async () => {
+    saveRecord({ ...work, version: "1.10.0" });
+    const github = fakeGitHub({ version: "1.9.0" });
+    const { code, out } = await run(["update"], github);
+    assert.equal(code, 0);
+    assert.match(out, /Up to date \(1\.10\.0\)/);
+    assert.deepEqual(github.calls, [NEWEST]);
+  });
+
+  it("update: works like install when nothing is installed yet", async () => {
+    assert.equal((await run(["update", "--host", "grok"])).code, 0);
+    assert.equal(read(".geo-pro/grok/skills/geo/SKILL.md"), `# geo ${VERSION}\n`);
+  });
+
+  for (const [when, saved, lines] of [
+    ["nothing is installed", null, ["installed: not installed", "newest:    1.4.0", "host:      —"]],
+    ["the newest is installed", "1.4.0", ["installed: 1.4.0", "newest:    1.4.0", "host:      grok"]],
+    ["an older one is installed", "1.3.0", ["installed: 1.3.0", "newest:    1.4.0", "host:      grok"]],
+  ]) {
+    it(`status: prints three lines and downloads nothing when ${when}`, async () => {
+      if (saved) saveRecord({ version: saved, host: "grok", staff: false, profile: null });
+      const github = fakeGitHub();
+      const { code, out } = await run(["status"], github);
+      assert.equal(code, 0);
+      assert.deepEqual(out.split("\n"), lines);
+      assert.deepEqual(github.calls, [NEWEST]);
+    });
+  }
+
+  const evil = "/abouchard11/midnight-seo-skills/releases/download/geo-pro-v9.9.9/midnight-geo-pro.zip";
+  for (const [when, github, message, args = ["install"]] of [
+    ["there is no release", { newest: () => new Response(null, { status: 404 }) }, /answered 404/],
+    ["an error answer still names a release", { newest: () => redirect(releaseUrl(VERSION), 500) }, /answered 500/],
+    ["the newest link names no version", { newest: () => redirect("https://github.com/login") }, /version/],
+    ["the newest link points at another site", { newest: () => redirect(`https://github.com.example.com${evil}`) }, /version/],
+    ["the newest link points at another repository", { newest: () => redirect(`https://github.com${evil}`.replace("abouchard11", "someone")) }, /version/],
+    ["the download is sent to another site", { release: () => redirect("https://example.com/midnight-geo-pro.zip") }, /away from GitHub/],
+    ["the download is sent to a lookalike site", { release: () => redirect("https://evilgithubusercontent.com/x.zip") }, /away from GitHub/],
+    ["the download drops https", { release: () => redirect(STORAGE.replace("https", "http")) }, /away from GitHub/],
+    ["the download redirects forever", { storage: () => redirect(STORAGE) }, /too many times/],
+    ["the download fails", { storage: () => new Response("gone", { status: 503 }) }, /answered 503/],
+    ["the file is not a zip", { storage: () => new Response("<html>") }, /did not return a zip/],
+    ["the zip has no skills", { zip: packZip(VERSION, { skills: false }) }, /no skills\//],
+    ["--staff is asked for and the zip has none", { zip: packZip(VERSION, { staff: false }) }, /no staff-bundles\//, ["install", "--staff"]],
+    ["the host is unknown", {}, /unknown --host/, ["install", "--host", "cursor"]],
+    ...["../../x", "a/b", "..", ".", "a\\b", "/tmp/x"].map((name) => [
+      `the profile is ${name}`,
+      {},
+      /--profile/,
+      ["install", "--host", "hermes", "--profile", name],
+    ]),
+  ]) {
+    it(`exits with 1 and leaves the home empty when: ${when}`, async () => {
+      const { code, err } = await run(args, fakeGitHub(github));
+      assert.equal(code, 1);
+      assert.match(err, message);
+      assert.deepEqual(readdirSync(home), []);
+    });
+  }
+
+  it("exits with 1 and leaves the home empty when: another site or repository is never asked for a file", async () => {
+    const github = fakeGitHub({ newest: () => redirect(`https://github.com.example.com${evil}`) });
+    await run(["install"], github);
+    assert.deepEqual(github.calls, [NEWEST]);
+    const sentAway = fakeGitHub({ release: () => redirect("https://example.com/midnight-geo-pro.zip") });
+    await run(["install"], sentAway);
+    assert.deepEqual(sentAway.calls, [NEWEST, releaseUrl(VERSION)]);
+  });
+
+  for (const [what, body] of [
+    ["cut short", '{"version": "1.3.0", "ho'],
+    ["empty", ""],
+    ["not a record", "null"],
+    ["an unknown host", { version: "1.3.0", host: "cursor" }],
+    ["a profile that is a path", { version: "1.3.0", host: "hermes", profile: "../../x" }],
+  ]) {
+    it(`stops at a damaged record: ${what}`, async () => {
+      saveRecord(body);
+      const before = read(".geo-pro/installed.json");
+      for (const command of ["update", "status"]) {
+        const { code, err } = await run([command]);
+        assert.equal(code, 1, command);
+        assert.match(err, /installed\.json is damaged\. Delete it and run install again/, command);
+      }
+      assert.equal(read(".geo-pro/installed.json"), before);
+      assert.deepEqual(readdirSync(home), [".geo-pro"]);
+    });
+  }
+
+  it("command line: reads install --host --staff --profile, with nothing else required", () => {
+    assert.deepEqual(parseArgs(["install", "--host", "hermes", "--staff", "--profile=work"]), {
+      command: "install",
+      host: "hermes",
+      staff: true,
+      profile: "work",
+      help: false,
+    });
+  });
+
+  for (const [args, message] of [
+    [["install", "--nope"], /unknown flag: --nope/],
+    [["install", "--host"], /--host needs a value/],
+    [["install", "--host="], /--host needs a value/],
+    [["install", "--host", "hermes", "--profile", "--staff"], /--profile needs a value/],
+    [["frobnicate"], /unknown command/],
+  ]) {
+    it(`command line: ${args.join(" ")} exits with 2 and changes nothing`, async () => {
+      const { code, err } = await run(args);
+      assert.equal(code, 2);
+      assert.match(err, message);
+      assert.deepEqual(readdirSync(home), []);
+    });
+  }
+
+  it("command line: never repeats or stores a key from an old command", async () => {
+    const key = "MDGP-AAAA-BBBB-CCCC-DDDD";
+    for (const args of [
+      ["install", "--license", key],
+      ["install", `--license=${key}`],
+      ["install", "--profile", `--license=${key}`],
+      ["install", key],
+    ]) {
+      const { code, out, err } = await run(args);
+      assert.equal(code, 2, args.join(" "));
+      assert.equal((out + err).includes(key), false, args.join(" "));
+      assert.deepEqual(readdirSync(home), []);
+    }
+  });
+
+  it("command line: asking for help succeeds, and a missing command does not", async () => {
+    assert.deepEqual(await run(["--help"]), { code: 0, out: helpText(), err: "" });
+    assert.deepEqual(await run([]), { code: 2, out: helpText(), err: "" });
+  });
+
+  it("no text a user sees asks for a key or payment, or shows a command that does not work", async () => {
+    const texts = {
+      help: helpText(),
+      readme: readFileSync(join(ROOT, "README.md"), "utf8"),
+      "package.json": readFileSync(join(ROOT, "package.json"), "utf8"),
+    };
+    for (const host of ["claude", "hermes", "grok"]) {
+      texts[`after install on ${host}`] = (await run(["install", "--host", host, "--staff"])).out;
+    }
+    for (const [name, text] of Object.entries(texts)) {
+      assert.doesNotMatch(text, /MDGP|--license|license key|proprietary|single-seat|\$99|\bbuy/i, name);
+      for (const [command] of text.matchAll(/npx \S+/g)) assert.equal(command, RUN, name);
+    }
+    for (const command of ["install", "update", "status"]) {
+      assert.ok(texts.help.includes(`${RUN} ${command}`), command);
+    }
+    assert.ok(texts.readme.includes(`${RUN} install`));
+    for (const host of ["claude", "hermes", "grok"]) {
+      assert.ok(texts[`after install on ${host}`].includes(`Updates: ${RUN} update`), host);
+      assert.ok(texts[`after install on ${host}`].includes(`${PACK}/issues`), host);
+    }
   });
 });
 
@@ -99,155 +350,14 @@ describe("unzipBuffer", () => {
   it("writes stored files and rejects traversal", () => {
     const dir = mkdtempSync(join(tmpdir(), "geo-pro-uz-"));
     try {
-      unzipBuffer(fixtureZip(), dir);
+      unzipBuffer(packZip(), dir);
       assert.equal(
         readFileSync(join(dir, `midnight-geo-pro-v${VERSION}/skills/geo/SKILL.md`), "utf8"),
         `# geo ${VERSION}\n`,
       );
-      assert.throws(() => {
-        unzipBuffer(storeEntry("../evil.txt", "nope"), dir);
-      }, /traversal|absolute/);
+      assert.throws(() => unzipBuffer(storeEntry("../evil.txt", "nope"), dir), /traversal|absolute/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("install / update / status", () => {
-  let home;
-  let prevHome;
-
-  beforeEach(() => {
-    home = mkdtempSync(join(tmpdir(), "geo-pro-home-"));
-    prevHome = process.env.GEO_PRO_HOME;
-    process.env.GEO_PRO_HOME = home;
-  });
-
-  afterEach(() => {
-    if (prevHome === undefined) delete process.env.GEO_PRO_HOME;
-    else process.env.GEO_PRO_HOME = prevHome;
-    rmSync(home, { recursive: true, force: true });
-  });
-
-  const read = (rel) => readFileSync(join(home, rel), "utf8");
-  const quiet = () => {};
-
-  it("installs into an empty home with no key, from the public release only", async () => {
-    const { fetch, calls } = fakeGitHub();
-    const logs = [];
-    const code = await main(["install"], { fetch, log: (m) => logs.push(m) });
-
-    assert.equal(code, 0);
-    assert.equal(read(".claude/skills/geo/SKILL.md"), `# geo ${VERSION}\n`);
-    assert.equal(read(".claude/skills/aeo/SKILL.md"), "# aeo\n");
-    assert.deepEqual(calls.urls, [LATEST_URL, versionedUrl(VERSION)]);
-    assert.match(logs.join("\n"), /github\.com\/abouchard11\/midnight-seo-skills\/issues/);
-  });
-
-  it("records what was installed and nothing about a license", async () => {
-    await runInstall({ host: "claude" }, { fetch: fakeGitHub().fetch, log: quiet });
-    const rec = JSON.parse(read(".geo-pro/installed.json"));
-    assert.deepEqual(Object.keys(rec).sort(), ["host", "installedAt", "profile", "staff", "version"]);
-    assert.equal(rec.version, VERSION);
-    assert.equal(rec.host, "claude");
-    assert.equal(rec.staff, false);
-  });
-
-  it("update does nothing when the installed version is the newest", async () => {
-    const { fetch, calls } = fakeGitHub();
-    await runInstall({ host: "claude" }, { fetch, log: quiet });
-    const out = await runUpdate({}, { fetch, log: quiet });
-    assert.deepEqual(out, { updated: false, version: VERSION });
-    assert.equal(calls.download, 1);
-  });
-
-  it("update installs a newer version with the choices made the first time", async () => {
-    await runInstall({ host: "hermes", staff: true, profile: "work" }, { fetch: fakeGitHub().fetch, log: quiet });
-    const newer = fakeGitHub({ version: "1.5.0" });
-    const out = await runUpdate({ host: "claude" }, { fetch: newer.fetch, log: quiet });
-    assert.deepEqual(out, { updated: true, version: "1.5.0" });
-    assert.equal(read(".hermes/profiles/work/skills/geo/SKILL.md"), "# geo 1.5.0\n");
-    const rec = readRecord();
-    assert.equal(rec.version, "1.5.0");
-    assert.equal(rec.host, "hermes");
-    assert.equal(rec.staff, true);
-    assert.equal(rec.profile, "work");
-  });
-
-  it("update accepts a record written by the license-key version and drops its digest", async () => {
-    mkdirSync(join(home, ".geo-pro"), { recursive: true });
-    writeFileSync(
-      join(home, ".geo-pro/installed.json"),
-      JSON.stringify({ version: "1.3.0", licenseDigest: "a".repeat(64), host: "claude", staff: false, profile: null }),
-    );
-    const out = await runUpdate({}, { fetch: fakeGitHub().fetch, log: quiet });
-    assert.deepEqual(out, { updated: true, version: VERSION });
-    assert.equal("licenseDigest" in readRecord(), false);
-  });
-
-  it("status reports installed and newest without a key", async () => {
-    const { fetch, calls } = fakeGitHub();
-    const logs = [];
-    const before = await runStatus({}, { fetch, log: (m) => logs.push(m) });
-    assert.deepEqual(before, { installed: null, latest: VERSION });
-    await runInstall({ host: "claude" }, { fetch, log: quiet });
-    const after = await runStatus({}, { fetch, log: (m) => logs.push(m) });
-    assert.deepEqual(after, { installed: VERSION, latest: VERSION });
-    assert.equal(calls.download, 1, "status never downloads the pack");
-    assert.match(logs.join("\n"), /not installed/);
-  });
-
-  it("--staff copies staff-bundles", async () => {
-    await runInstall({ host: "claude", staff: true }, { fetch: fakeGitHub().fetch, log: quiet });
-    assert.equal(read(".geo-pro/staff-bundles/STAFF.md"), "# staff\n");
-  });
-
-  const failures = [
-    ["there is no release", { latest: () => new Response("Not Found", { status: 404 }) }, /404/],
-    [
-      "the redirect names no version",
-      { latest: () => new Response(null, { status: 302, headers: { Location: "https://github.com/login" } }) },
-      /version/,
-    ],
-    [
-      "the redirect leaves the pack's own releases",
-      {
-        latest: () =>
-          new Response(null, {
-            status: 302,
-            headers: { Location: "https://example.com/geo-pro-v9.9.9/midnight-geo-pro.zip" },
-          }),
-      },
-      /version/,
-    ],
-    ["the download fails", { download: () => new Response("gone", { status: 500 }) }, /500/],
-    ["the file is not a zip", { download: () => new Response("<html>", { status: 200 }) }, /zip/],
-  ];
-  for (const [when, github, message] of failures) {
-    it(`fails with exit code 1 and writes nothing when ${when}`, async () => {
-      const { fetch } = fakeGitHub(github);
-      const { code, text } = await captureStderr(() => main(["install"], { fetch, log: quiet }));
-      assert.equal(code, 1);
-      assert.match(text, message);
-      assert.deepEqual(readdirSync(home), []);
-    });
-  }
-});
-
-describe("what a reader sees", () => {
-  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
-  const pkg = readFileSync(join(ROOT, "package.json"), "utf8");
-
-  it("never asks for a key or a payment", () => {
-    for (const [name, text] of Object.entries({ help: helpText(), readme, pkg })) {
-      assert.doesNotMatch(text, /MDGP|--license|license key|proprietary|single-seat|\$99|\bbuy/i, name);
-    }
-  });
-
-  it("only shows commands that work before the package is on npm", () => {
-    for (const [name, text] of Object.entries({ help: helpText(), readme })) {
-      assert.match(text, /npx github:abouchard11\/geo-pro install/, name);
-      assert.doesNotMatch(text, /npx geo-pro/, name);
     }
   });
 });

@@ -13,7 +13,7 @@ The [pack](https://github.com/abouchard11/midnight-seo-skills) is 16 skills for 
 ## Commands
 
 - `install [--host claude|hermes|grok] [--staff] [--profile <hermes-profile>]`
-- `update` reinstalls if a newer pack version exists, with the options you chose the first time
+- `update` installs the newest version when yours is older. It repeats your most recent `install`, so if you use more than one host, run `install` again for the others. With nothing installed yet, it works like `install`.
 - `status` shows the installed version and the newest one
 
 `--host claude` (default) copies `skills/` to `~/.claude/skills/`.
@@ -21,7 +21,7 @@ The [pack](https://github.com/abouchard11/midnight-seo-skills) is 16 skills for 
 `--host grok` copies skills to `~/.geo-pro/grok/skills/`; `--staff` also drops Grok bot cards at `~/.geo-pro/grok`.
 With any host, `--staff` copies the named staff bundles to `~/.geo-pro/staff-bundles/`.
 
-A skill you already have under the same name, such as `geo` or `signal`, is overwritten. Back up your own copy first.
+A skill you already have under the same name, such as `geo` or `signal`, is overwritten. Back up your own copy first. An update also replaces `seo-references/core.md`, so keep a copy of that file once you have filled it in.
 
 The installer downloads the newest zip from the pack's [public GitHub releases](https://github.com/abouchard11/midnight-seo-skills/releases). It keeps one small file, `~/.geo-pro/installed.json`, with the version and the options you chose.
 
